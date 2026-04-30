@@ -1,0 +1,40 @@
+name: Feature Request
+description: Suggest a new section, topic, or improvement
+title: "[FEATURE] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Help us make this guide more comprehensive!
+  - type: dropdown
+    id: request_type
+    attributes:
+      label: Request Type
+      options:
+        - New module / section
+        - Additional code example
+        - New case study
+        - Topic expansion
+        - New learning path
+    validations:
+      required: true
+  - type: input
+    id: topic
+    attributes:
+      label: Topic / Title
+      placeholder: "e.g., Fine-tuning with Axolotl framework"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What should be covered and why is it valuable?
+    validations:
+      required: true
+  - type: textarea
+    id: resources
+    attributes:
+      label: Reference Resources
+      description: Papers, blog posts, or documentation that could be used

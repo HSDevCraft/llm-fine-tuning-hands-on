@@ -1,0 +1,43 @@
+name: Bug Report
+description: Report incorrect information, broken code, or errors in the guide
+title: "[BUG] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve the LLM Fine-Tuning Guide!
+  - type: input
+    id: file
+    attributes:
+      label: File / Section
+      description: Which file and section contains the issue?
+      placeholder: "e.g., 04_implementation.md § LoRA Training Loop"
+    validations:
+      required: true
+  - type: dropdown
+    id: bug_type
+    attributes:
+      label: Type of Issue
+      options:
+        - Incorrect technical information
+        - Broken / non-working code example
+        - Outdated API usage
+        - Typo or formatting error
+        - Broken link
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What is wrong and what should it be instead?
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment (for code issues)
+      description: Python version, library versions, GPU type
+      placeholder: "Python 3.11, transformers 4.37.0, CUDA 12.1, A100"
