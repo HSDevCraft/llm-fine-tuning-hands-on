@@ -3,8 +3,8 @@
 > **A comprehensive, production-grade technical guide on fine-tuning large language models and mitigating hallucinations.** Built for practitioners — every section includes working code, trade-off analysis, and real-world context.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
-[![Modules](https://img.shields.io/badge/Modules-11-blue)]()
-[![Code Examples](https://img.shields.io/badge/Code%20Examples-80%2B-green)]()
+[![Modules](https://img.shields.io/badge/Modules-12-blue)]()
+[![Code Examples](https://img.shields.io/badge/Code%20Examples-120%2B-green)]()
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)]()
 
 ---
@@ -24,6 +24,7 @@
 | 09 | [Advanced Mitigation](./09_advanced_mitigation.md) | Self-consistency, PRM, CoT verification, fact-checking pipelines, semantic entropy |
 | 10 | [Deployment](./10_deployment.md) | vLLM, TGI, speculative decoding, monitoring, drift detection, continuous improvement |
 | 11 | [Case Studies](./11_case_studies.md) | E-commerce support, medical notes, code review, financial reports, multilingual FAQ |
+| 12 | [System Design & Interview Mastery](./12_system_design_and_interview_prep.md) | 5 system design walkthroughs, 40+ interview Q&A, algorithm implementations, debugging guide |
 
 **Reference:**
 - [QUICK_REFERENCE.md](./QUICK_REFERENCE.md) — All formulas, comparison tables, 30 interview Q&A, acronym table
@@ -56,14 +57,21 @@ Focus: Deep hallucination understanding, mitigation strategies, production valid
 ### Path 4: Interview Preparation
 **Duration: 3–5 days**
 ```
-QUICK_REFERENCE → 01 → 03 → 07 → 08 → 09
+12 → QUICK_REFERENCE → 01 → 03 → 07 → 08 → 09
 ```
-Focus: Master the 30 most-tested Q&A, formulas, and comparison tables.
+Focus: System design walkthroughs, 40+ Q&A at all levels, coding challenges, debugging patterns.
+
+### Path 6: System Design Focus
+**Duration: 2–3 days**
+```
+12 → 05 → 10 → 11
+```
+Focus: Production architecture, multi-tenant serving, data flywheel, hallucination systems.
 
 ### Path 5: Full Course (Sequential)
 **Duration: 3–4 weeks**
 ```
-01 → 02 → 03 → 04 → 05 → 06 → 07 → 08 → 09 → 10 → 11
+01 → 02 → 03 → 04 → 05 → 06 → 07 → 08 → 09 → 10 → 11 → 12
 ```
 
 ---
