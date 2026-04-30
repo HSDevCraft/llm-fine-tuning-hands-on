@@ -732,4 +732,161 @@ class OutputGuardrail:
 
 ---
 
+## Module Interview Q&A — Hallucination Mitigation
+
+**Q: What is RAG and how does it reduce hallucination at the architectural level?**
+
+A: Retrieval-Augmented Generation (RAG) grounds the LLM's response in external, verifiable evidence retrieved at inference time. Instead of relying solely on parametric knowledge (learned weights), the model generates conditioned on retrieved documents: `P(y|x, D)` where D is retrieved context. This reduces hallucination because: (1) the model no longer needs to "recall" facts from noisy training data — they are explicitly provided, (2) cite-then-generate prompting forces the model to attribute claims to sources, (3) faithfulness can be post-validated with NLI against the retrieved context.
+
+**Key limitation:** RAG does not eliminate hallucination — the model can still hallucinate by ignoring the context or generating information from parameters instead of the provided document.
+
+---
+
+**Q: Explain the "cite-then-generate" prompting strategy and why it works.**
+
+A: Instead of asking the model to answer directly, ask it to cite evidence first:
+```
+Standard: "Answer the question based on the context."
+Cite-then-generate: "First identify the relevant quotes from the context that support 
+your answer. Then answer the question citing only those quotes."
+```
+This works because: (1) the model must commit to a citation before making a claim, creating a traceable chain of reasoning, (2) the model's attention is focused on the cited passage when generating the answer, reducing drift to parametric knowledge, (3) post-hoc validation can check NLI(cited_quote, generated_claim) rather than the full context.
+
+---
+
+**Q: When is a structured output validator more effective than NLI for hallucination detection?**
+
+A: NLI checks semantic faithfulness (does the claim contradict the source?) but cannot validate structural constraints. Structured output validation with Pydantic/JSON Schema is more effective when:
+- **Format violations** are the primary risk (model generates a date in wrong format, a percentage > 100%, a missing required field)
+- **Type constraints** matter (integer where float was generated, negative where positive required)
+- **Enumerated values** are expected (model generates a category not in the allowed list)
+
+Use NLI when semantic faithfulness to a source is the concern. Use structured validation when the output must conform to a schema. Use both for high-stakes applications.
+
+---
+
+**Q: How does temperature reduction compare to RAG for reducing hallucination in factual QA?**
+
+A: Temperature reduction (T=0 greedy vs T=0.7) is the cheapest, fastest fix — no infrastructure changes needed. It reduces hallucination by 20-40% on factual tasks by eliminating sampling randomness. RAG reduces hallucination by 50-80% by providing explicit evidence. They are complementary: use T=0 with RAG for best results. Key tradeoff: T=0 reduces diversity — for creative or open-ended tasks, T=0 produces boring, repetitive outputs. RAG adds latency (retrieval + reranking adds 200-500ms) and requires a corpus to search.
+
+---
+
+**Q: What is the difference between a whitelist guardrail and an NLI-based faithfulness check?**
+
+A: 
+- **Whitelist guardrail:** Rule-based filter that rejects responses matching known bad patterns (hallucination keywords like "according to recent studies", fabricated citation patterns, year claims outside training cutoff). Fast (regex, <1ms), zero false negatives for covered patterns, but brittle — only catches known patterns, easily circumvented by rephrasing.
+- **NLI faithfulness:** Semantic model that checks whether a generated claim is supported by a reference document. Generalizes to novel phrasings, handles paraphrases, detects factual contradictions. Slower (50-100ms per check), can have false positives (marks correct claims as contradictions if stated differently).
+
+**In production:** Use whitelist as first-pass filter (fast, catch obvious violations), NLI as second-pass for semantic validation of claims that passed the whitelist.
+
+---
+
+**Q: How do you construct "honesty fine-tuning" preference pairs for DPO?**
+
+A: The goal is to train the model to prefer acknowledging uncertainty over confidently hallucinating:
+1. **Positive examples (chosen):** Responses that say "I'm not certain about X, but Y..." or "Based on the provided information..." for questions where the model's knowledge is uncertain.
+2. **Negative examples (rejected):** Responses that confidently state incorrect facts or fabricate citations.
+3. **Data sources:**
+   - TruthfulQA: 817 questions designed to elicit hallucinations — use model outputs as rejected, human-corrected as chosen
+   - Manually craft abstention pairs for your domain's known uncertainty areas
+   - Use factual error detectors to mine production traffic for hallucinated/correct response pairs
+
+---
+
+**Q: What is a guardrail system and how do you architect one for production?**
+
+A: A guardrail system is a set of automated checks that validate LLM inputs and outputs, blocking or modifying responses that violate safety, factual, or quality constraints.
+
+```
+Architecture:
+  Input Guardrails (before LLM):
+    - Prompt injection detector
+    - PII detector (block if PII in user input)
+    - Topic classifier (route off-topic to fallback)
+  
+  Output Guardrails (after LLM):
+    - Safety classifier (toxicity, harmful content)
+    - NLI faithfulness (for RAG responses)
+    - Schema validator (for structured outputs)
+    - Confidence threshold (flag low-confidence responses)
+  
+  Action on violation:
+    - Block + return error message
+    - Modify (redact PII, add disclaimer)
+    - Route to human review
+    - Fallback to safer template response
+```
+
+---
+
+## System Design: Multi-Layer Hallucination Mitigation for Medical Chatbot
+
+**Problem:** "Design a hallucination mitigation system for a medical chatbot that answers patient questions. The system must have < 1% hallucination rate and full audit trail."
+
+```
+MITIGATION ARCHITECTURE (defense in depth)
+
+LAYER 1: PRE-GENERATION (before LLM call)
+  ├── Query Analysis
+  │   - Classify: factual/medical vs conversational
+  │   - Factual medical → activate full RAG + validation pipeline
+  │   - Conversational → standard LLM with safety guardrails only
+  │
+  ├── Intent Safety Check [20ms]
+  │   - LlamaGuard: detect dangerous medical advice requests
+  │   - Blocklist: "how much medication to take", "can I stop taking"
+  │   - If dangerous → hard block, return "Please consult your physician"
+  │
+  └── RAG Retrieval [200ms]
+      - Query: encode + retrieve from PubMed/clinical guidelines index
+      - Top-5 chunks with relevance score
+      - If max_relevance < 0.6 → abstain ("I don't have reliable information on this")
+      - If max_relevance ≥ 0.6 → proceed with retrieved context
+
+LAYER 2: GENERATION [500ms]
+  - System prompt: "You are a medical assistant. Answer ONLY based on the provided
+    context. If the context does not contain the answer, say 'I don't have enough
+    information to answer this safely. Please consult your doctor.'"
+  - Cite-then-generate format: [CITATION: source_1] claim_1. [CITATION: source_2] claim_2.
+  - Temperature: 0.1 (minimize sampling randomness)
+  - Structured output: require citations for every factual claim
+
+LAYER 3: POST-GENERATION VALIDATION [150ms]
+  ├── NLI Faithfulness [80ms]
+  │   - NLI(retrieved_context, response)
+  │   - Entailment score < 0.75 → flag as potentially unfaithful
+  │   - Contradiction score > 0.3 → block, return abstention message
+  │
+  ├── Medical Entity Verification [50ms]
+  │   - Extract: drug names, dosages, conditions via MedNER
+  │   - Verify each entity against UMLS/RxNorm knowledge graph
+  │   - Any unverified medical entity → add disclaimer
+  │
+  └── Citation Verification [20ms]
+      - Each [CITATION: X] must match an actual retrieved chunk
+      - Fabricated citation → strip claim + add "source not available"
+
+LAYER 4: CONFIDENCE SCORING
+  Score = 0.4 × faithfulness + 0.4 × entity_verification + 0.2 × citation_coverage
+  
+  Score ≥ 0.8: return to user
+  Score 0.6–0.8: return with disclaimer "Please verify with healthcare provider"
+  Score < 0.6: escalate to human pharmacist/clinician review queue
+
+AUDIT TRAIL:
+  Every request logged with:
+  - {query, retrieved_chunks, response, nli_score, entity_checks, confidence_score}
+  - Immutable append-only log (S3 + hash chain)
+  - HIPAA-compliant: all PII encrypted at rest and in transit
+  - Retention: 7 years (medical records compliance)
+
+PERFORMANCE TARGETS:
+  Hallucination rate:     < 1%    (validated monthly via clinical review)
+  p99 latency:           < 2 sec  (including all validation layers)
+  Abstention rate:        < 15%   (too high → expand knowledge base)
+  Human escalation rate:  < 5%    (too high → improve model or reduce scope)
+```
+
+---
+
 *Next: [09 — Advanced Mitigation](./09_advanced_mitigation.md)*

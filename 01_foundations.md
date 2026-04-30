@@ -353,4 +353,119 @@ Alignment often comes at a cost to capability, known as the **alignment tax**. R
 
 ---
 
+## Module Interview Q&A — Foundations
+
+**Q: What is the difference between pretraining and fine-tuning, and why can't you fine-tune your way out of a bad base model?**
+
+A: Pretraining learns general world knowledge and language structure from trillions of tokens via next-token prediction. Fine-tuning shapes *behavior* — how the model communicates that knowledge. A base model with gaps in factual coverage, poor reasoning, or weak language understanding will still exhibit those same gaps after fine-tuning, because fine-tuning cannot inject knowledge that doesn't exist in the weights. Fine-tuning primarily modifies the model's output *style* and *task alignment*, not its underlying knowledge capacity.
+
+---
+
+**Q: Explain the three stages of ChatGPT-style training (SFT → RM → PPO). What is the purpose of each?**
+
+A:
+- **SFT (Supervised Fine-Tuning):** Teaches the base model to follow instructions by training on (prompt, ideal_response) pairs. Establishes a baseline helpful policy `π_SFT`.
+- **Reward Model (RM) training:** Learns a scalar `r(x, y)` from human preference rankings (y_w ≻ y_l). Captures what "good" means according to human annotators — helpfulness, accuracy, harmlessness.
+- **PPO fine-tuning:** Maximizes `E[r(x,y)] - β·KL(π || π_SFT)`. The KL term prevents the policy from diverging too far from SFT (reward hacking prevention). Produces the final aligned model.
+
+---
+
+**Q: Why does DPO not require a reward model, and what is the key mathematical insight?**
+
+A: DPO exploits the fact that the closed-form optimal policy of the KL-constrained RL objective is `π*(y|x) ∝ π_ref(y|x)·exp(r(x,y)/β)`. Rearranging gives `r(x,y) = β·log(π*(y|x)/π_ref(y|x)) + β·log Z(x)`. Substituting into the Bradley-Terry preference model, the partition function `Z(x)` cancels — leaving a loss that only depends on log-probability ratios between policy and reference. No separate reward model needed.
+
+---
+
+**Q: What is the "alignment tax" and what causes it?**
+
+A: The alignment tax is the degradation in general benchmark performance (MMLU, HumanEval) that occurs after RLHF/DPO alignment. Causes:
+- SFT on narrow instruction data reduces performance on tasks not in the SFT set
+- PPO's KL constraint is imperfect — some capability is traded for instruction following
+- Over-optimization of reward model leads to reward hacking, which manifests as capability degradation
+Mitigation: high-quality curated SFT data (LIMA showed 1K beats 52K noisy examples), conservative KL penalty, monitoring benchmark scores throughout alignment training.
+
+---
+
+**Q: What is the Chinchilla scaling law and how does it affect fine-tuning decisions?**
+
+A: Chinchilla (Hoffmann et al. 2022) showed that optimal compute allocation requires **equal scaling of parameters and tokens**: `N_optimal ∝ sqrt(C)` and `D_optimal ∝ sqrt(C)`. For a given compute budget C, you should train a ~2× smaller model on ~2× more tokens than the "Kaplan" rule suggested. Implication for fine-tuning: if the base model is Chinchilla-undertrained (e.g., LLaMA-1 was), it may benefit more from additional pretraining than from fine-tuning. Llama 3 was trained on 15T tokens (the original Llama on 1T) — this is why Llama 3-8B can outperform Llama 1-65B on many tasks.
+
+---
+
+**Q: How does instruction tuning differ from RLHF in terms of what behaviors they teach?**
+
+A: Instruction tuning (SFT on instruction-following data) teaches the model to understand and execute explicit commands — it shapes the *format* and *basic task execution*. RLHF teaches the model to maximize implicit human preferences — things that are hard to specify in instructions like: appropriate level of hedging, not being sycophantic, handling ambiguity gracefully, stylistic polish. RLHF captures the difference between "technically correct" and "what a human actually wants."
+
+---
+
+**Q: What is the difference between task-specific fine-tuning and domain adaptation fine-tuning?**
+
+A: 
+- **Task-specific:** Teach the model a new capability it couldn't do before (e.g., classify sentiment in a specific taxonomy, extract specific entity types). The training data is pairs of (input, structured_output).
+- **Domain adaptation:** Update the model's knowledge and language register for a specialized domain (e.g., medical, legal, code). Uses continued pretraining on domain text, followed by instruction tuning on domain Q&A. Domain adaptation does not teach new capabilities — it updates the model's vocabulary, factual priors, and stylistic register.
+
+---
+
+**Q: Why is ORPO more memory-efficient than DPO, and what does it sacrifice?**
+
+A: DPO requires keeping a frozen reference model `π_ref` in GPU memory alongside the policy `π_θ` — effectively doubling the GPU memory requirement (two 7B models = 28GB at minimum). ORPO eliminates the reference model entirely by using a per-example odds ratio: the model is simultaneously penalized for generating rejected responses and rewarded for chosen ones using only the model's own log-probs. The sacrifice: ORPO's alignment signal is weaker for complex preference distributions where the reference model's log-probs provide crucial grounding context.
+
+---
+
+## System Design: RLHF Training Infrastructure
+
+**Problem:** "Design the infrastructure to run a full RLHF pipeline on a 7B LLM with a team of 20 human annotators."
+
+```
+PHASE 1: SFT (1–2 weeks)
+  Data: 10K–50K high-quality (prompt, response) pairs
+  Infra: 2×A100 80GB, QLoRA r=64, 3 epochs
+  Output: π_SFT checkpoint
+
+PHASE 2: Preference Data Collection (2–4 weeks)
+  Annotators: 20 human raters
+  Tool: Label Studio or Argilla (open-source annotation UI)
+  Process:
+    1. Sample prompts from target distribution
+    2. Generate 2–4 responses per prompt from π_SFT (T=0.8)
+    3. Annotators rank responses: best → worst
+    4. Convert rankings to (y_w, y_l) pairs
+    5. Quality check: inter-annotator agreement (Cohen's κ ≥ 0.6)
+  Volume: 20 annotators × 50 pairs/day × 20 days = 20,000 preference pairs
+
+PHASE 3: Reward Model Training (3–5 days)
+  Architecture: Base LM + linear head → scalar reward
+  Data: 20K preference pairs, 80/20 split
+  Training: Full fine-tune (small RM — 1B or 3B), Adam, 2e-5 LR
+  Eval: Held-out preference prediction accuracy (target: ≥ 70%)
+  Monitor: Reward distribution on held-out prompts
+
+PHASE 4: PPO Training (1–2 weeks)
+  Components (all need GPU memory simultaneously):
+    - Actor (π_θ):    7B policy being trained
+    - Critic (V_φ):   Value function (same arch, separate weights)
+    - Reward model:   Frozen, scores actor outputs
+    - Reference (π_ref): Frozen π_SFT for KL penalty
+  GPU requirement: 4×A100 80GB (DeepSpeed ZeRO-3)
+  Key hyperparameters:
+    - β (KL penalty): 0.01–0.1
+    - PPO clip ε: 0.2
+    - Rollout batch: 64 prompts per step
+    - Mini-batch size: 8
+  Monitor: reward_mean, kl_divergence, response_length, diversity
+
+ALTERNATIVE: Use TRL's PPOTrainer or switch to DPO (2× simpler, 2× less GPU)
+```
+
+**DPO shortcut (recommended for most teams):**
+```
+Skip reward model + PPO → 
+  Use 20K preference pairs directly in DPO training
+  GPU: 2×A100 (policy + frozen reference)
+  Time: 1–3 days instead of 1–2 weeks
+  Quality: 90–95% of full RLHF quality on most tasks
+```
+
+---
+
 *Next: [02 — Data Strategy](./02_data_strategy.md)*

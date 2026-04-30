@@ -481,4 +481,160 @@ model = torch.compile(model, mode="reduce-overhead")
 
 ---
 
+## Module Interview Q&A — Infrastructure
+
+**Q: What is the roofline model and how do you use it to diagnose GPU bottlenecks?**
+
+A: The roofline model plots achievable performance (FLOP/s) against arithmetic intensity (FLOPs/byte). Every kernel sits either on the **memory bandwidth roof** (memory-bound: most time spent loading data) or the **compute roof** (compute-bound: most time on arithmetic). For LLM training:
+- **Small batch sizes (1–4):** Memory-bound — each matrix multiply loads weights but performs few FLOPs. Increasing batch size moves you toward compute-bound.
+- **Large batch sizes (32+):** Compute-bound — arithmetic intensity is high, GPU utilization improves.
+- **Diagnosis:** Use `torch.profiler` or `nsys`. If memory bandwidth utilization > 80% and compute utilization < 40% → memory-bound. Fix: increase batch size, reduce sequence length, use Flash Attention.
+
+---
+
+**Q: Explain the four types of parallelism used for large model training and when to use each.**
+
+A:
+- **Data Parallelism (DDP):** Each GPU holds a full model copy, processes different batches, gradients averaged. Simple, high efficiency. Use when model fits in one GPU.
+- **Pipeline Parallelism (PP):** Split layers across GPUs (GPU 0 gets layers 0-8, GPU 1 gets 9-16, etc.). Reduces model memory per GPU but introduces pipeline "bubbles" (idle time). Use for 100B+ models that don't fit in memory even with other techniques.
+- **Tensor Parallelism (TP):** Split individual weight matrices across GPUs (each GPU holds half the columns/rows). Requires high-bandwidth NVLink between GPUs. Use within a node for 70B+ models.
+- **Sequence Parallelism (SP):** Split the sequence dimension across GPUs. Used in conjunction with TP for very long contexts.
+
+**Practical recipe for 70B on 8×A100:** ZeRO-3 (FSDP) for data+optimizer sharding + TP within node + no PP (avoids bubble overhead for fine-tuning).
+
+---
+
+**Q: What is ZeRO and what does each stage shard?**
+
+A: ZeRO (Zero Redundancy Optimizer) progressively eliminates redundant copies of training state across data-parallel GPUs:
+- **ZeRO-1:** Shards optimizer states only (m, v for Adam). 4× memory reduction vs baseline.
+- **ZeRO-2:** Shards optimizer states + gradients. 8× reduction. Weights still replicated.
+- **ZeRO-3 / FSDP:** Shards optimizer states + gradients + model weights. ~N× reduction where N = number of GPUs. All data, including weights, is gathered from all GPUs on demand for each layer's forward/backward pass.
+
+Each shard is gathered via `all_gather` before use and freed after — this adds communication overhead (~15% latency on NVLink, ~30% on InfiniBand). ZeRO-3 is the right choice when: model doesn't fit in a single GPU's memory even with quantization.
+
+---
+
+**Q: How does Flash Attention avoid materializing the full attention matrix?**
+
+A: Standard attention materializes `S = QK^T / sqrt(d_k)` — an `(N×N)` matrix in HBM — then softmax, then `O = SV`. For N=4096, this is 4096×4096×4 bytes = 64MB per head per forward pass.
+
+Flash Attention uses **tiling**: processes attention in blocks of size `B_r × B_c` that fit in SRAM (~20MB). For each tile:
+1. Loads Q, K, V tiles from HBM to SRAM (fast)
+2. Computes partial attention scores
+3. Applies online softmax normalization (running max/sum tracking)
+4. Accumulates output O without materializing the full matrix
+5. Writes only O back to HBM
+
+Memory: O(N) instead of O(N²). Speed: 2–4× faster because SRAM bandwidth (~19 TB/s) >> HBM bandwidth (~2 TB/s).
+
+---
+
+**Q: What is gradient checkpointing and what is the compute-memory trade-off?**
+
+A: During standard backprop, all forward activations are stored in memory for use in the backward pass — consuming O(L × batch × seq × d) memory where L = layers. Gradient checkpointing discards activations after the forward pass and recomputes them during backpropagation when needed:
+
+```
+Standard:    Store all activations → O(L) memory, O(1) extra compute
+Checkpointing: Store only selected "checkpoints" → O(sqrt(L)) memory, O(1) extra forward pass
+```
+
+**Trade-off:** Saves 60–70% of activation memory at the cost of ~33% more compute (one extra forward pass per layer during backward). For fine-tuning where compute is cheaper than memory, this is almost always worth it. Enable with `gradient_checkpointing=True` in `TrainingArguments`.
+
+---
+
+**Q: How do you select between A100 vs H100 for fine-tuning? What about consumer GPUs?**
+
+A:
+
+| GPU | Memory | BF16 TFLOPS | Use Case | Cost |
+|-----|--------|-------------|----------|------|
+| RTX 4090 | 24 GB | 82.6 | QLoRA 7B fine-tuning | $1,600 |
+| A100 40GB | 40 GB | 312 | LoRA 13B, QLoRA 70B | $12,000 |
+| A100 80GB | 80 GB | 312 | Full FT 7B, LoRA 70B | $20,000 |
+| H100 80GB | 80 GB | 989 (FP8) | Any model, fastest | $35,000 |
+
+**Decision rules:**
+- Personal project / budget: RTX 4090 (QLoRA only)
+- Production 7B weekly retraining: A100 40GB spot ($1.30/hr)
+- Production 70B fine-tuning: 2–4× A100 80GB
+- Maximum throughput / training speed: H100 (3× faster than A100 for same job)
+- H100 breakeven vs A100: If training runs >8 hours/week, H100's 3× speed pays back cost difference in ~6 months.
+
+---
+
+**Q: What causes GPU utilization to be low (<70%) during training and how do you fix it?**
+
+A: Common causes ranked by frequency:
+1. **CPU data loading bottleneck:** `dataloader_num_workers=0` or too small. Fix: set to 4–8. Profile with `nvidia-smi` — if GPU utilization oscillates (spikes to 100%, drops to 0%), this is the cause.
+2. **Small batch size:** Not enough work per kernel launch. Fix: increase batch size (with gradient accumulation to maintain effective batch size).
+3. **Sequence length too short:** Each matrix multiply is too small to saturate compute. Fix: use packing to fill context windows.
+4. **Memory fragmentation:** After many alloc/free cycles, GPU memory becomes fragmented. Fix: `torch.cuda.empty_cache()` or restart training.
+5. **Python GIL bottleneck:** Heavy preprocessing in the main thread. Fix: preprocess and cache the dataset before training.
+
+---
+
+## System Design: Multi-Node GPU Training Cluster
+
+**Problem:** "Design the infrastructure to fine-tune a 70B model on 128 A100 80GB GPUs with fault tolerance."
+
+```
+HARDWARE TOPOLOGY:
+  16 nodes × 8×A100 80GB each = 128 GPUs total
+  Intra-node: NVLink (600 GB/s bidirectional) — for tensor parallelism
+  Inter-node: InfiniBand HDR 200Gbps — for data parallelism all-reduce
+  Storage: Shared NFS (100 GB/s) for checkpoints + dataset
+
+PARALLELISM STRATEGY:
+  Tensor Parallelism (TP): 8 (within each node via NVLink)
+  Data Parallelism (DP):   16 (across nodes via InfiniBand)
+  Pipeline Parallelism:    1 (disable for fine-tuning — bubbles too costly)
+  Total GPUs: TP × DP = 8 × 16 = 128 ✓
+  
+  Memory per GPU: 70B × 2 bytes / 128 = ~1.1 GB model weights
+  After ZeRO-3: each GPU holds 1.1 GB model shard → fits in 80 GB easily
+  Activation memory: ~10 GB per GPU with gradient checkpointing
+
+FAULT TOLERANCE:
+  Checkpoint strategy:
+    - Save full model state every 30 minutes to shared NFS
+    - On node failure: coordinator detects via heartbeat timeout (30s)
+    - Relaunch failed ranks with latest checkpoint
+    - Elastic training: reduce DP degree from 16 to 15 if one node lost
+    
+  Spot instance handling (AWS):
+    - Use AWS P4d spot instances (8×A100)
+    - 2-minute warning before preemption → trigger checkpoint
+    - Auto-relaunch with SageMaker Training or Ray Train
+    - Expected preemption rate: ~5% per hour → checkpoint every 20 min
+
+TRAINING CONFIGURATION (DeepSpeed ZeRO-3):
+  {
+    "zero_optimization": {
+      "stage": 3,
+      "offload_optimizer": {"device": "cpu"},  // for 70B
+      "overlap_comm": true,
+      "contiguous_gradients": true
+    },
+    "gradient_accumulation_steps": 4,
+    "gradient_clipping": 1.0,
+    "bf16": {"enabled": true},
+    "train_micro_batch_size_per_gpu": 1
+  }
+
+MONITORING:
+  - DCGM (Data Center GPU Manager): GPU health, ECC errors, temperature
+  - Prometheus + Grafana: training loss, throughput (tokens/sec), GPU utilization
+  - Alert on: loss spike, GPU memory >95%, any GPU error, inter-node bandwidth drop
+  
+EXPECTED THROUGHPUT:
+  70B forward pass FLOPs: ~6 × 70B × seq_len ≈ 6.72×10¹² FLOPs/step (seq=1024)
+  A100 theoretical: 312 TFLOPS BF16
+  128 GPUs: 40,000 TFLOPS total
+  MFU (Model FLOP Utilization) target: 35–45% for 70B with ZeRO-3
+  Effective: 14,000–18,000 TFLOPS → ~2,000–2,600 tokens/sec training throughput
+```
+
+---
+
 *Next: [06 — Evaluation and Benchmarking](./06_evaluation_benchmarking.md)*

@@ -388,4 +388,151 @@ def extract_token_probability(
 
 ---
 
+## Module Interview Q&A — Hallucination Taxonomy
+
+**Q: What is the difference between intrinsic and extrinsic hallucination? Give a concrete example of each.**
+
+A:
+- **Intrinsic hallucination:** Generated output directly contradicts the provided source context. Example: Source says "The company was founded in 1998." Model says "The company was founded in 1988." This is directly verifiable against the input.
+- **Extrinsic hallucination:** Generated output contains information not present in (but not necessarily contradicted by) the source. Example: Source describes a drug's mechanism of action. Model adds specific dosage recommendations not mentioned anywhere in the source. This requires external knowledge to verify.
+
+Intrinsic is caught by NLI (entailment checking against source). Extrinsic requires external knowledge base lookup (FactScore, web retrieval).
+
+---
+
+**Q: Explain the three root-cause categories of hallucination and which is most important for fine-tuning.**
+
+A:
+1. **Training data noise:** Models learn to "fill in" plausible-sounding text patterns learned from noisy web data containing factual errors. Hard to fix post-training — requires better pretraining data curation.
+2. **Model architecture limits:** Attention mechanisms can miss key facts in long contexts ("lost in the middle" effect). Self-attention is O(N²) — facts at positions N/2 receive the least attention weight. Limited by context window capacity.
+3. **Decoding randomness:** High temperature sampling encourages the model to explore less-probable tokens, which are less well-grounded. Setting temperature → 0 reduces hallucination rate significantly.
+
+**For fine-tuning practitioners:** Decoding hyperparameters (temperature, top-p) and prompt engineering are the fastest wins. Training data noise requires expensive data cleanup. Architecture limits require model redesign.
+
+---
+
+**Q: What is the "lost in the middle" phenomenon and how do you mitigate it?**
+
+A: Liu et al. (2023) showed that LLMs perform significantly worse at retrieving facts from the middle of long contexts compared to the beginning and end. The attention mechanism, while theoretically attending to all positions, has been observed to effectively "ignore" middle content. Mitigations:
+1. **Reorder retrieved chunks:** Place most relevant passages at the beginning or end of context, not in the middle.
+2. **Reduce context length:** Include only the top-3 to top-5 most relevant chunks rather than top-20.
+3. **Positional emphasis:** Add "[IMPORTANT]" markers or repeat key facts at the beginning.
+4. **Long-context fine-tuning:** Fine-tune on tasks that require retrieval from middle positions.
+
+---
+
+**Q: How does temperature affect hallucination rate, and what is the optimal temperature for factual tasks?**
+
+A: Temperature T scales the logit distribution before softmax: `p_i ∝ exp(logit_i / T)`. Low T → distribution concentrates on high-probability (most likely / most-trained) tokens → less hallucination but less diversity. High T → distribution spreads to lower-probability tokens → more diversity but more hallucination since low-probability tokens are less well-grounded.
+
+**Practical guidance:**
+- Factual QA, medical, legal: T=0 (greedy) or T=0.1–0.2
+- General assistant: T=0.3–0.7
+- Creative writing: T=0.7–1.2
+- Note: T=0 with top-p=0 is effectively greedy decoding; with `do_sample=False` in HuggingFace.
+
+---
+
+**Q: What is Expected Calibration Error (ECE) and how do you measure it for an LLM?**
+
+A: ECE measures the gap between a model's expressed confidence and its actual accuracy:
+```
+ECE = Σ_b (|B_b|/N) × |accuracy(B_b) - confidence(B_b)|
+```
+Where bins B_b group predictions by confidence level. A perfectly calibrated model has ECE = 0. LLMs are famously over-confident — they express high token probabilities for wrong answers.
+
+**Measurement for LLMs:**
+1. Create a set of binary (correct/incorrect) questions
+2. Ask model + extract token probability of the "yes/correct" answer token
+3. Bin by probability (0-10%, 10-20%, ..., 90-100%)
+4. In each bin: compare mean probability vs actual accuracy
+5. ECE = weighted average of |accuracy - confidence| per bin
+
+High ECE (>0.15) means confidence scores are unreliable for uncertainty estimation.
+
+---
+
+**Q: What causes knowledge boundary failure (model states facts confidently outside its training cutoff)?**
+
+A: Several compounding factors:
+1. **No explicit uncertainty training:** Base LMs are trained to predict next tokens confidently — they have no mechanism to express "I don't know."
+2. **Temporal reasoning failure:** The model doesn't know it has a knowledge cutoff and cannot distinguish between current and outdated information.
+3. **Pattern completion bias:** LLMs complete plausible patterns — if asked "The current president of X is...", the pattern completion pressure produces a name even if the training data is outdated.
+
+Mitigation: (1) Fine-tune on abstention data where "I don't know" is the correct answer for out-of-distribution questions, (2) Add explicit date-awareness to system prompt, (3) RAG with current sources for time-sensitive queries.
+
+---
+
+## System Design: Hallucination Monitoring System for Production
+
+**Problem:** "Design a real-time hallucination monitoring system for a production LLM deployed in a financial services chatbot."
+
+```
+ARCHITECTURE: Multi-Layer Hallucination Detection
+
+LAYER 1: INLINE DETECTION (synchronous, every request)
+  Triggered: Every LLM response before returning to user
+  
+  Check 1: Confidence Threshold [2ms]
+    - Compute mean token log-probability of response
+    - If mean_logprob < -2.5 → flag as low-confidence
+    - Action: prepend "I'm not fully certain, but..."
+  
+  Check 2: Source Faithfulness [50ms] (only for RAG responses)
+    - NLI(retrieved_context, response) using cross-encoder/nli-deberta-v3-base
+    - If contradiction_score > 0.5 → flag as potential hallucination
+    - Action: replace response with "Based on available information: [faithful_excerpt]"
+  
+  Check 3: Factual Claim Detector [10ms]
+    - Regex patterns for: statistics, dates, names, citations, prices
+    - Flag responses containing unverified factual claims
+    - Action: append disclaimer "Please verify this information."
+
+LAYER 2: ASYNC SAMPLING AUDIT (1% of traffic, async)
+  Triggered: Random sample post-response
+  
+  Deep Check: FactScore Pipeline [2-5 sec]
+    1. Decompose response into atomic claims (GPT-4o-mini)
+    2. For each claim: retrieve supporting evidence (web search or KB)
+    3. NLI(evidence, claim) → supported/unsupported/refuted
+    4. FactScore = % supported claims
+  
+  Log: {request_id, response, factscore, claim_breakdown}
+  Alert: If FactScore < 0.7 for 3+ consecutive samples → PagerDuty alert
+
+LAYER 3: DRIFT DETECTION (daily batch)
+  Metric: 7-day rolling hallucination rate (from async audits)
+  Baseline: established in first 2 weeks of deployment
+  Method: 
+    - Kolmogorov-Smirnov test on FactScore distributions
+    - Alert if KS p-value < 0.05 (distribution has shifted significantly)
+  Triggers retraining evaluation if hallucination rate increases > 2% from baseline
+
+DASHBOARDS (Grafana):
+  Real-time:
+    - Inline check pass/fail rates (per check type)
+    - Response confidence score distribution
+    - NLI faithfulness score histogram
+  
+  Daily:
+    - FactScore trend over time
+    - Topic-level hallucination breakdown (which topics hallucinate most)
+    - Examples of flagged responses (for human review queue)
+
+HUMAN REVIEW:
+  Queue: responses flagged by both Layer 1 AND Layer 2
+  Volume: typically 0.5-1% of traffic
+  Action: human annotator labels true/false positive
+  Feedback loop: label data used for next fine-tuning iteration
+
+FINANCIAL CONTEXT SPECIFICS:
+  High-risk flags (always route to human review):
+    - Any response containing specific price targets, percentages, or returns
+    - Any mention of specific securities buy/sell recommendations
+    - Any response containing regulatory compliance language (SEC, FINRA)
+  Compliance: all flagged responses logged to immutable audit trail (S3 + Glacier)
+```
+
+---
+
 *Next: [08 — Hallucination Mitigation](./08_hallucination_mitigation.md)*

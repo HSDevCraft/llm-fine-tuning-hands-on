@@ -773,4 +773,154 @@ All of the above (production critical system)?
 
 ---
 
+## Module Interview Q&A — Advanced Mitigation
+
+**Q: What is self-consistency decoding and why does it outperform greedy decoding on reasoning tasks?**
+
+A: Self-consistency (Wang et al., 2022) generates N diverse reasoning paths at temperature T=0.7–1.0, extracts the final answer from each, and takes a majority vote. It outperforms greedy because: (1) reasoning tasks have multiple valid solution paths — any single path may contain errors; (2) diverse sampling explores different subspaces of the model's reasoning capabilities; (3) errors are unlikely to be systematic across all N paths; (4) answers that appear consistently across many paths are more likely to be correct (the model's "consensus" knowledge). Typical improvement: +10–20% on GSM8K, MATH with N=16 samples vs greedy.
+
+---
+
+**Q: Explain the difference between Process Reward Models (PRM) and Outcome Reward Models (ORM).**
+
+A:
+- **ORM:** Trained on final answer correctness only. Loss: `BCE(r_φ(x, full_solution), correct)`. Simple to train but provides no signal about *which step* in the reasoning chain was wrong. A model can reach the correct answer via flawed logic and be rewarded.
+- **PRM:** Trained on step-level correctness labels. Scores each reasoning step: `r_φ(x, step_1), r_φ(x, step_2), ...`. Requires expensive step-level human annotations (or MC estimation). Enables: (1) identifying exactly which reasoning step failed, (2) beam search over reasoning steps (not just final answers), (3) process-supervised RL training.
+
+PRM is critical when: the reasoning chain must be correct (not just the answer), e.g., medical diagnosis, mathematical proof verification, code debugging.
+
+---
+
+**Q: What is semantic entropy and how does it measure uncertainty better than token probability?**
+
+A: Token probability uncertainty (e.g., mean log-prob of response) is unreliable because: a confidently-stated wrong answer has high token probability. Semantic entropy (Kuhn et al., 2023) clusters multiple sampled responses by semantic equivalence (using entailment), then computes entropy over the semantic clusters:
+
+```
+H_semantic = -Σ_c P(cluster_c) × log P(cluster_c)
+```
+
+High semantic entropy = the model is generating diverse, inconsistent answers = uncertain. Low semantic entropy = the model consistently generates semantically equivalent answers = confident. This is a much better calibrated uncertainty measure than token probabilities because it captures meaning-level agreement, not surface-level token agreement.
+
+---
+
+**Q: How does FLARE differ from standard RAG and when should you use it?**
+
+A: Standard RAG retrieves documents once at the start of generation based on the original query. FLARE (Forward-Looking Active REtrieval) triggers retrieval dynamically during generation whenever token probability falls below a threshold:
+
+```
+Generate token t_i:
+  If P(t_i | t_<i, context) < θ (e.g., 0.5):
+    Use partially generated text as retrieval query
+    Retrieve new evidence
+    Regenerate from the low-confidence position with new context
+```
+
+**When to use FLARE:** Long-form generation tasks where information needs evolve through the document (research reports, multi-section documents, long-horizon QA). Standard RAG retrieves for the initial question but cannot handle mid-generation information needs. FLARE adds ~20-40% latency overhead — only use when output length justifies it.
+
+---
+
+**Q: What is the Best-of-N (BoN) sampling strategy and how does it combine with a reward model?**
+
+A: BoN generates N candidate responses and selects the one with the highest reward model score:
+1. Sample N responses at T=0.7–1.0 from the policy
+2. Score each with reward model r_φ(x, y_i)
+3. Return argmax_i r_φ(x, y_i)
+
+Equivalently with a PRM: score each response's final step and select the highest-scoring reasoning chain. BoN is a powerful inference-time compute scaling strategy — it shifts compute from training to inference. Key finding: BoN with N=256 achieves similar quality to a PPO-trained model, but at 256× inference cost. Practical use: when training budget is fixed but inference budget is flexible, or for high-stakes single queries where quality >> latency.
+
+---
+
+**Q: How do you implement a multi-stage fact-checking pipeline for a legal document generation system?**
+
+A:
+```
+Stage 1: Claim Extraction [LLM]
+  Prompt: "Extract all factual claims from the following legal text as a JSON list."
+  Output: ["Company X was founded in 1998", "Revenue was $50M in Q3 2023", ...]
+
+Stage 2: Per-Claim Verification [NLI + Retrieval]
+  For each claim:
+    a. Retrieve top-3 relevant documents from legal KB (case law, contracts, filings)
+    b. NLI(retrieved_doc, claim) → {entailment, neutral, contradiction}
+    c. Classification: entailment → supported; contradiction → hallucinated; neutral → unverified
+
+Stage 3: Revision [LLM]
+  For each hallucinated/unverified claim:
+    - If supported evidence found elsewhere → replace with supported version
+    - If no evidence found → add caveat or remove claim
+    - If contradicted → flag for human review (high risk)
+
+Stage 4: Final NLI Check
+  Full response NLI against all sources → ensure no contradictions remain
+```
+
+---
+
+## System Design: Fact-Checking Pipeline for Financial Report Generation
+
+**Problem:** "Design a system that generates quarterly earnings reports for 500 companies with < 0.1% factual error rate."
+
+```
+INPUT: Raw financial data (JSON), company metadata, prior reports
+
+STAGE 1: Structured Data Extraction [deterministic, no LLM]
+  Parse: balance sheet, income statement, cash flow from structured JSON
+  Compute: derived metrics (growth rates, margins, ratios)
+  Store: validated_facts = {
+    revenue: {value: 50.2, unit: "M USD", period: "Q3 2023", source: "income_stmt_L12"},
+    yoy_growth: {value: 0.12, computed_from: ["Q3 2023 revenue", "Q3 2022 revenue"]},
+    ...
+  }
+  Validation: assert all cross-references consistent (balance sheet equation holds, etc.)
+
+STAGE 2: Report Generation [LLM with strict constraints]
+  Context: validated_facts (as structured context, not free text)
+  Prompt:
+    "Generate a quarterly earnings report section for {company}.
+     Use ONLY the figures provided in [VALIDATED_FACTS].
+     Every numerical claim MUST be formatted as:
+     {{value}} [FACT_REF: {fact_key}]
+     Do not include any figures not present in VALIDATED_FACTS."
+  
+  Temperature: 0 (deterministic)
+  Format: structured output enforced via Pydantic schema
+
+STAGE 3: Automated Fact Verification [post-generation]
+  For each [FACT_REF: X] in generated text:
+    - Look up X in validated_facts
+    - Verify: generated_value == validated_facts[X].value (within 0.1% tolerance)
+    - Verify: generated_unit matches expected unit
+    - Verify: generated_period matches stated period
+  
+  Unlinked numerical claims (no FACT_REF tag): flag as potential hallucinations
+  Contradiction detection: NLI scan across all sections
+
+STAGE 4: Cross-Section Consistency Check
+  Extract all financial figures across all sections
+  Build figure dependency graph: if Section A says revenue = $50M,
+    Section B comparing to prior quarter must use same $50M baseline
+  Flag: any figure appearing in multiple sections with different values
+
+STAGE 5: Compliance Check
+  Required disclosures: verify all legally-required statements present
+  Forward-looking language: flag any projections without proper disclaimers
+  Material misstatement detection: compare vs prior 8-K filings for consistency
+
+OUTPUT QUALITY GATES:
+  - 0 unresolved fact references
+  - 0 numerical contradictions across sections  
+  - All required disclosures present
+  - Compliance review passed
+  
+PASS → human CFO review (spot check 10%) → file
+FAIL → return to generation with specific error context
+
+ACCURACY METRICS (monthly audit):
+  Target: < 0.1% numerical error rate (FINRA compliance requirement)
+  Measure: human audit of 50 random reports per month
+  Escalation: any systematic error pattern → retrain fact-grounding model
+```
+
+---
+
 *Next: [10 — Deployment](./10_deployment.md)*

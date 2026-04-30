@@ -537,4 +537,133 @@ Do you need to serve many task-specific variants simultaneously?
 
 ---
 
+## Module Interview Q&A — Fine-Tuning Methods
+
+**Q: What is the intrinsic dimensionality hypothesis underlying LoRA?**
+
+A: Aghajanyan et al. (2020) showed that fine-tuning weight updates `ΔW` lie in a low-dimensional subspace — the "intrinsic dimension" of the task. Even though `W ∈ R^{d×k}` has millions of parameters, the actual degrees of freedom needed to adapt to a new task is much smaller (often rank 1–8). LoRA exploits this by constraining `ΔW = BA` where `rank(BA) = r`. The initialization `B=0, A~N(0,σ²)` ensures the adapter starts as a zero perturbation, then gradually learns the task-relevant subspace through gradient descent.
+
+---
+
+**Q: Walk me through the memory comparison of full FT vs LoRA vs QLoRA for a 7B model during training.**
+
+A:
+
+| Component | Full FT | LoRA (r=16) | QLoRA (r=16, NF4) |
+|-----------|---------|-------------|-------------------|
+| Model weights | 14 GB (BF16) | 14 GB (BF16, frozen) | 3.6 GB (NF4+DQ) |
+| Trainable param gradients | 14 GB | ~0.3 GB | ~0.3 GB |
+| Adam optimizer states (2× FP32) | 56 GB | ~1.2 GB | ~1.2 GB (paged) |
+| Activations (seq=2048, bs=2) | ~4 GB | ~4 GB | ~2 GB (with GC) |
+| **Total** | **~88 GB** | **~20 GB** | **~7.1 GB** |
+
+QLoRA enables 7B training on a single 24GB GPU. Full FT requires 4–5×A100 80GB.
+
+---
+
+**Q: What is the difference between LoRA and adapter layers?**
+
+A: Both add small trainable modules to a frozen base model, but architecturally:
+- **Adapters (Houlsby et al.):** Insert sequential bottleneck layers `(down → nonlinearity → up)` *inside* each transformer layer. This adds inference latency because the adapter is in the forward path and cannot be merged into base weights.
+- **LoRA:** Adds *parallel* low-rank branches `BAx` to existing linear layers. At inference, `ΔW = BA` can be merged: `W' = W + BA`. **No inference overhead** after merging — this is LoRA's key practical advantage. Adapters have ~0.1–1% inference latency increase; merged LoRA has 0%.
+
+---
+
+**Q: How does prefix tuning differ from prompt tuning, and what are the limitations of both?**
+
+A:
+- **Prompt tuning:** Prepends K learnable "soft tokens" only to the input embedding layer. Only tunes `K × d_model` parameters. Very parameter-efficient but weak capacity — struggles on complex tasks.
+- **Prefix tuning:** Prepends K learnable vectors to the Keys and Values of *every* attention layer. Much more expressive (K × L × 2 × d_model params, where L = layers). But the prefix occupies context window space and creates a mismatch between training (prefix in KV cache) and inference (prefix must be recomputed).
+
+Both suffer from: (1) optimization instability (train via reparameterization), (2) limited task adaptation for complex domains, (3) non-mergeability into base weights. LoRA dominates both in practice.
+
+---
+
+**Q: When would you choose full fine-tuning over LoRA, even if memory allows both?**
+
+A: Scenarios where full FT is worth the cost:
+1. **Very large dataset (>500K examples):** LoRA's capacity may be the limiting factor; full FT can extract more value from large data.
+2. **Catastrophic task shift:** When the task requires deep restructuring of knowledge representations (e.g., teaching a general LLM to follow strict medical coding taxonomy from scratch).
+3. **Production model that will never be updated:** If you merge LoRA anyway and the model is frozen post-deploy, full FT may give marginally better quality worth the one-time cost.
+4. **Continual pretraining:** Training on domain-specific text (not instruction pairs) — requires updating factual knowledge in FFN layers; PEFT capacity is often too limited.
+
+---
+
+**Q: What is IA³ and how does it compare to LoRA in terms of parameter efficiency?**
+
+A: IA³ (Liu et al., 2022) multiplies key, value, and FFN activations by learned scalar vectors:
+```
+K' = (l_k ⊙ K),  V' = (l_v ⊙ V),  FFN' = (l_ff ⊙ FFN_hidden)
+```
+where `l_k, l_v, l_ff ∈ R^d` — just `3d` parameters per layer total. For a 7B model: ~300K parameters (vs ~40M for LoRA r=16). IA³ is 100× more parameter-efficient than LoRA but correspondingly weaker in adaptation capacity. Best for: few-shot domain prompting scenarios where you want to "steer" the model's activations with minimal parameters.
+
+---
+
+**Q: What is the rank stabilization problem in LoRA and how does rsLoRA solve it?**
+
+A: Standard LoRA scales the output by `α/r`. When sweeping ranks (e.g., r=4, 16, 64), the effective learning rate contribution of the adapter changes as `α/r`:
+- r=4, α=16 → scale = 4.0
+- r=16, α=16 → scale = 1.0  
+- r=64, α=16 → scale = 0.25
+
+Each rank requires a different `α` (and thus different LR) to be trained optimally. rsLoRA replaces this with `α/sqrt(r)`:
+- r=4 → scale = 8.0; r=16 → scale = 4.0; r=64 → scale = 2.0
+
+The scaling is gentler and doesn't collapse to near-zero at high ranks, maintaining stable gradient flow regardless of the rank chosen.
+
+---
+
+## System Design: Multi-Client PEFT Serving Infrastructure
+
+**Problem:** "Design a system where 100 enterprise clients each have a LoRA adapter fine-tuned on Llama 3-8B. The system must serve 5,000 RPS with <200ms p99 per client."
+
+```
+ARCHITECTURE: LoRA Multiplexing with Tiered Caching
+
+CLIENT REQUEST
+  ↓ (JWT contains tenant_id)
+LOAD BALANCER (tenant-aware routing)
+  → route to GPU group by consistent hash(tenant_id)
+  ↓
+GPU INFERENCE NODE (per node):
+  ├── Base Model: Llama 3-8B (BF16, 16 GB, loaded once)
+  ├── GPU Adapter Cache (LRU, 8 adapters × 50MB = 400MB)
+  │     Hit  → apply adapter, generate (~80ms)
+  │     Miss → load from CPU RAM (~5ms), then generate
+  └── CPU Adapter Cache (all 100 adapters × 50MB = 5GB)
+        Miss → load from S3 (~150ms), cache in CPU
+
+CAPACITY PLANNING:
+  Per node: 8 GPU-cached adapters, ~800 tok/s throughput
+  5,000 RPS × 150 tokens avg = 750,000 tok/s needed
+  Nodes needed: 750,000 / 800 ≈ 940 nodes
+  
+  With 8× adapter concurrency per node (vLLM continuous batching):
+  Effective tok/s per node: ~6,400 tok/s
+  Nodes needed: 750,000 / 6,400 ≈ 120 nodes (A100 80GB)
+  Cost: 120 × $2/hr = $240/hr on-demand
+
+CACHE STRATEGY:
+  Hot adapters (top 20% = 20 adapters, handle 80% of requests)
+    → Always pinned in GPU cache
+  Warm adapters (next 30 = 30 adapters)
+    → CPU RAM, promote to GPU on request
+  Cold adapters (remaining 50)
+    → S3, load time ~150ms (acceptable for rare clients)
+
+ADMISSION CONTROL:
+  Per-tenant rate limiting: 50 RPS max per tenant
+  Global circuit breaker: if GPU memory > 90%, reject new cold adapter loads
+  Queue depth limit: 100 pending requests per GPU group
+
+vLLM config:
+  --enable-lora
+  --max-loras 8          # GPU-cached
+  --max-cpu-loras 100    # CPU-cached  
+  --max-lora-rank 64
+  --gpu-memory-utilization 0.90
+```
+
+---
+
 *Next: [04 — Implementation](./04_implementation.md)*

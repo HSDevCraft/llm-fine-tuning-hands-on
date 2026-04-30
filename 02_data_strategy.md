@@ -810,4 +810,160 @@ def analyze_topic_coverage(records: list[dict]) -> np.ndarray:
 
 ---
 
+## Module Interview Q&A — Data Strategy
+
+**Q: Why does data quality matter more than quantity for instruction fine-tuning?**
+
+A: LIMA (Zhou et al., 2023) demonstrated that 1,000 carefully curated examples matched 52,000 noisy examples on instruction-following quality. The key insight: the base model already contains factual knowledge and language understanding from pretraining. SFT only teaches the *format and style* of responses. A noisy dataset teaches noisy formats; a high-quality dataset teaches clean, helpful formats. Noisy data also introduces competing gradient signals — the model learns conflicting behaviors that cancel each other out.
+
+---
+
+**Q: What are the three most important deduplication techniques for LLM training data and when do you use each?**
+
+A:
+- **Exact deduplication** (SHA-256 hash matching): O(N) time, catches identical documents. Always apply first — cheapest and catches the most duplicates in web crawl data.
+- **Near-duplicate deduplication** (MinHash LSH, Jaccard similarity): O(N·log N), catches paraphrases and slightly modified documents. Use threshold 0.85–0.9 Jaccard. Essential for web crawl where the same article appears on thousands of mirrors.
+- **Semantic deduplication** (embedding similarity, cosine > 0.95): Most expensive (requires embedding all documents). Use selectively on high-value instruction datasets where near-duplicate detection misses semantically identical but syntactically different examples.
+
+---
+
+**Q: How do you handle PII in training data without destroying dataset utility?**
+
+A: Staged approach:
+1. **NER-based detection:** SpaCy or Presidio to tag PERSON, EMAIL, PHONE, SSN, CREDIT_CARD entities
+2. **Regex fallback:** Catch structured PII that NER misses (email patterns, credit card patterns, SSNs)
+3. **Replacement strategy:**
+   - Names → `[PERSON_1]`, `[PERSON_2]` (preserve coreference)
+   - Emails → `user@example.com` (preserve format)
+   - Phones → `(555) 555-1234`
+   - Numbers → `[REDACTED]`
+4. **Quality check:** Sample 1% of redacted examples — verify redaction didn't break semantic coherence
+5. **Do not:** blindly delete PII-containing examples (destroys too much useful data)
+
+---
+
+**Q: What is the Self-Instruct method and what are its limitations?**
+
+A: Self-Instruct (Wang et al., 2022) generates new instruction-following examples using an LLM itself:
+1. Seed with 175 human-written tasks
+2. Generate new task descriptions with the LLM
+3. Generate input-output pairs for each task
+4. Filter: remove low-quality, duplicate, or unsafe examples
+5. Add to seed pool; repeat
+
+**Limitations:**
+- Inherits the generating model's biases and gaps
+- Tends to generate safe, generic tasks (over-represents QA, summarization)
+- Requires aggressive quality filtering (often discards 50%+ of generated examples)
+- Cannot teach knowledge the generator doesn't have
+- Diversity degrades over iterations without careful sampling
+
+---
+
+**Q: How do you construct high-quality preference pairs for DPO without human annotators?**
+
+A: **RLAIF (RL from AI Feedback)** approach:
+1. Sample 3–5 responses per prompt from your SFT model at T=0.8–1.0
+2. Use GPT-4 or Claude as judge: "Which response is better and why?" with structured rubric
+3. Apply Constitutional AI principles: score for helpfulness, harmlessness, honesty separately
+4. Use magnitude of score difference as confidence filter: keep only pairs where |score_w - score_l| ≥ 2 (on a 1–10 scale)
+5. Validate 5% of pairs with human review to calibrate judge quality
+6. Expected yield: ~60–70% of generated pairs pass quality threshold
+
+---
+
+**Q: What is data contamination and how do you detect it?**
+
+A: Contamination occurs when benchmark test examples appear in training data, inflating evaluation scores. Detection:
+```python
+def detect_contamination(training_texts, benchmark_tests, n=13):
+    """n-gram overlap detection (standard: 13-gram)."""
+    from collections import Counter
+    train_ngrams = set()
+    for text in training_texts:
+        tokens = text.lower().split()
+        train_ngrams.update(tuple(tokens[i:i+n]) for i in range(len(tokens)-n+1))
+    
+    contaminated = []
+    for test_item in benchmark_tests:
+        tokens = test_item.lower().split()
+        test_ngrams = {tuple(tokens[i:i+n]) for i in range(len(tokens)-n+1)}
+        if test_ngrams & train_ngrams:  # intersection non-empty
+            contaminated.append(test_item)
+    return contaminated
+```
+Industry standard: 13-gram overlap flags contamination. GPT-4 technical report used this method.
+
+---
+
+**Q: When would you use synthetic data generation via model distillation vs. Self-Instruct?**
+
+A:
+- **Self-Instruct:** When you want diverse general-purpose instruction-following data. The teacher model generates both tasks AND responses. Good for bootstrapping from scratch.
+- **Model distillation:** When you have real user queries but lack high-quality responses. Use a stronger model (GPT-4, Claude) to generate ideal responses to your real queries. Produces *task-specific* high-quality data. Much higher quality per example than Self-Instruct since tasks come from real distribution.
+- **Rule:** Use real queries + distilled responses whenever possible. Fall back to Self-Instruct only when you have no real queries.
+
+---
+
+## System Design: Large-Scale Training Data Pipeline
+
+**Problem:** "Design a data processing pipeline that takes 1TB of raw web crawl data and produces a clean, deduplicated, quality-filtered 10GB instruction fine-tuning dataset."
+
+```
+Stage 1: Ingestion & Format Normalization (distributed, Spark)
+  Input:  1TB WARC files (Common Crawl)
+  Steps:
+    - Extract text from HTML (trafilatura / resiliparse)
+    - Normalize encoding to UTF-8
+    - Language detection (fastText): keep English only (or target language)
+    - Min length filter: discard < 100 words
+  Output: ~500GB cleaned text
+
+Stage 2: Quality Filtering (Spark + custom models)
+  Steps:
+    - Perplexity filter (KenLM): discard top/bottom 5% by perplexity
+      (top = gibberish, bottom = templated/repetitive)
+    - C4-style heuristics:
+        * Remove pages with <3 sentences ending in punctuation
+        * Remove pages with "lorem ipsum"
+        * Remove pages with >10% JavaScript content
+    - Toxicity filter (Perspective API or local classifier): discard > 0.7 score
+  Output: ~200GB
+
+Stage 3: Deduplication (Spark + datasketch)
+  Steps:
+    - Exact dedup via SHA-256 on normalized text (paragraph-level)
+    - MinHash LSH (threshold=0.85, num_perm=128)
+      * Partition by first 2 chars of MinHash signature
+      * Process 1000+ partitions in parallel
+    - Cross-partition pass: sample 10% of "similar" cluster representatives
+  Output: ~50GB unique documents
+
+Stage 4: Instruction Pair Extraction
+  Method: Evol-Instruct or Self-Instruct pipeline
+  Steps:
+    - Identify instructable contexts from web data
+    - Generate (instruction, response) pairs using GPT-4 API
+    - Filter: LLM-judge quality score ≥ 7/10 (sample 100% via local model, spot-check 5% with GPT-4)
+  Cost: ~$5,000–$20,000 in API costs for 100K pairs
+  Output: ~100K instruction pairs (~1GB)
+
+Stage 5: Final Assembly
+  - Stratified sampling: balance task types
+  - PII redaction (Presidio)
+  - Format conversion to ChatML / Alpaca / ShareGPT
+  - Train/val split (95/5), hash-based (no leakage)
+  - DVC version tracking with SHA hash of final dataset
+  Output: 10GB production-ready dataset
+
+Infrastructure:
+  - Spark cluster: 10 × 32-core nodes, 256GB RAM each
+  - MinHash index: Redis cluster (50GB)
+  - GPT-4 API: async batching via Langchain / instructor
+  - Total processing time: ~48 hours end-to-end
+  - Cost: ~$2,000 compute + $10,000–20,000 API costs
+```
+
+---
+
 *Next: [03 — Fine-Tuning Methods](./03_finetuning_methods.md)*

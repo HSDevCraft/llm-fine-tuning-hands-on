@@ -495,4 +495,222 @@ Hindi           54%                               76%
 
 ---
 
+## Module Interview Q&A — Case Studies & Production Lessons
+
+**Q: What were the most impactful findings from the real-world case studies presented in this module?**
+
+A: Key cross-cutting lessons:
+1. **Quality > Quantity for SFT data** (CS1, CS2): Both e-commerce and medical cases confirmed that 5K–20K carefully curated examples outperformed 100K+ noisy examples. The LIMA finding generalizes to production.
+2. **Continued pretraining adds disproportionate value for specialized domains** (CS2): The medical case study showed +15% accuracy from CPT before SFT — fine-tuning alone on a general model left significant quality on the table.
+3. **Higher LoRA rank for complex tasks** (CS3): Code review required r=64–128 to handle complex multi-file reasoning, while customer support worked well at r=16.
+4. **Post-processing beats model changes for precision tasks** (CS3, CS4): Adding syntax validators (code) and numerical fact-checkers (finance) was more reliable than trying to train away errors.
+5. **Multilingual: fine-tune on target language, don't translate at inference** (CS5): Translation-then-inference introduced latency and compounded errors; multilingual fine-tuning was both faster and more accurate.
+
+---
+
+**Q: How do you decide between continued pretraining + SFT vs SFT-only for a domain adaptation task?**
+
+A: Decision factors:
+
+| Factor | CPT + SFT | SFT Only |
+|--------|-----------|----------|
+| Domain vocabulary | Highly specialized (medical, legal codes) | General vocabulary with domain context |
+| Base model domain exposure | Minimal domain text in pretraining | Moderate exposure |
+| Quality target | Maximum (safety-critical) | Good to great |
+| Data availability | Large domain corpus available (>1B tokens) | Only instruction pairs available |
+| Time/budget | Can afford weeks of training | Days at most |
+
+Rule: If the base model struggles on basic domain-specific terminology and reasoning (test: prompt it with domain jargon and check responses), CPT is worth the investment. If it understands the domain but needs behavioral alignment, SFT is sufficient.
+
+---
+
+**Q: A fine-tuned customer support LLM starts hallucinating after 3 months in production. How do you diagnose and fix this?**
+
+A: Systematic diagnosis:
+1. **Check for distribution shift:** Compare recent user query embeddings vs. training data embeddings (KS test). If p < 0.05 → queries have shifted outside the training distribution.
+2. **Check data freshness:** Was new product/policy information added after the training cutoff? Hallucinations about specific products/policies = knowledge gap.
+3. **Check for prompt injection:** Review logs for unusual system prompt patterns — users may have discovered a way to trigger off-distribution generation.
+4. **Measure hallucination rate by topic:** Use NLI scoring on logged queries — which topics have highest contradiction rates?
+
+Fixes (in order of cost):
+- Immediate: Add NLI faithfulness gate to catch hallucinations before serving
+- Medium-term: Rebuild RAG with updated knowledge base
+- Long-term: Retrain with new examples covering the drifted distribution + DPO on hallucination-corrected pairs
+
+---
+
+**Q: How do you build a business case for LLM fine-tuning investment?**
+
+A: Frame around measurable ROI:
+```
+Cost of fine-tuning (one-time + ongoing):
+  - GPU compute: ~$50–500/week (QLoRA)
+  - Engineering time: 2–4 weeks initial setup
+  - Data labeling: $5K–$50K depending on volume/quality
+
+Cost savings (measurable):
+  - Reduced human review: if hallucination rate drops from 10% to 3%:
+    10M queries/month × 7% reduction × $0.05/review = $35K/month saved
+  - Reduced escalations: if support CSAT improves 15%, fewer escalations to humans
+  - Reduced API costs: fine-tuned 7B replacing GPT-4 calls = $0.002 vs $0.06/query:
+    1M queries/month × $0.058 savings = $58K/month
+
+ROI calculation:
+  Monthly savings: $93K
+  Monthly cost: ~$3K (compute + ops)
+  Net monthly benefit: $90K
+  Payback period: initial investment / monthly benefit ≈ 1–2 months
+```
+
+---
+
+**Q: How do you handle conflicting annotations in DPO preference data?**
+
+A: Conflicting annotations occur when different annotators choose different responses as "better" for the same prompt. Solutions:
+1. **Agreement threshold:** Only use pairs with inter-annotator agreement ≥ 2/3 annotators (majority vote). Discard ambiguous pairs.
+2. **Confidence-weighted DPO:** Weight the DPO loss by agreement strength — unanimous pairs (3/3) get weight 1.0, majority pairs (2/3) get weight 0.5.
+3. **Label smoothing:** Use `label_smoothing=0.1` in DPO loss — prevents the model from becoming overconfident on ambiguous pairs.
+4. **Adjudication:** For high-value or high-conflict cases, have a senior annotator or domain expert adjudicate.
+5. **Separate into tiers:** Train on high-confidence pairs first, evaluate, then decide whether to include low-confidence pairs.
+
+---
+
+**Q: What is the "data flywheel" and how do successful products implement it?**
+
+A: The data flywheel is a compounding improvement cycle: better model → better product → more users → more usage data → better training data → better model. Implementation in practice:
+
+1. **Signal collection:** Log every interaction with implicit feedback signals (session length, follow-up queries, copy-paste actions, re-queries indicating unsatisfied responses).
+2. **Preference pair mining:** Identify "correction pairs" — when a user asks the same question twice with different phrasing after an unsatisfying first response, both responses can be labeled (y_l = first, y_w = corrected/rephrased response that satisfied user).
+3. **Quality gating:** Automated filtering → LLM judge → human spot-check (1%).
+4. **Trigger-based retraining:** When high-quality new examples exceed a threshold (e.g., 5,000), automatically trigger a new training run.
+5. **Measurement:** Track model quality metrics over time vs. user growth — a functioning flywheel shows both curves improving together.
+
+---
+
+**Q: How do you evaluate a multilingual fine-tuned model across 12 languages fairly?**
+
+A: Fairness challenges: test set size, evaluation metric translation, cultural nuance.
+
+Strategy:
+1. **Stratified test sets:** Equal test set size per language (at least 200 examples), not proportional to training data size.
+2. **Native evaluation:** Use human evaluators fluent in each target language for a subset (50 examples/language). Never use MT-translated rubrics.
+3. **Language-agnostic metrics where possible:** BERTScore with multilingual BERT, semantic similarity.
+4. **Per-language reporting:** Never report aggregate multilingual metrics only — high-resource languages (English, Chinese) can mask poor performance on low-resource languages (Swahili, Bengali).
+5. **Cultural calibration:** Test on culturally-specific scenarios per language (e.g., date formats, units of measurement, politeness registers).
+
+---
+
+## System Design: End-to-End Domain-Specific LLM for a Hospital System
+
+**Problem:** "Design a complete LLM system for a hospital that assists physicians with clinical note generation from patient consultations. Must be HIPAA-compliant, accurate, and usable by non-technical staff."
+
+```
+SYSTEM OVERVIEW:
+  Input:  Recorded physician-patient consultation (audio) + patient EHR data
+  Output: Draft SOAP note (Subjective, Objective, Assessment, Plan)
+  Users:  500 physicians across 10 hospitals
+
+COMPONENT 1: SPEECH-TO-TEXT
+  Model: Whisper Large v3 (medical ASR fine-tuned)
+  Fine-tuning data: 1,000 hours annotated medical consultations (with consent)
+  Accuracy target: WER < 5% on medical terminology
+  HIPAA: audio files encrypted AES-256 at rest, processed in VPC, never leave hospital network
+
+COMPONENT 2: DATA INTEGRATION
+  Sources pulled for context:
+    - Patient demographics, allergies, medications (FHIR R4 API)
+    - Recent lab results (last 30 days)
+    - Problem list, active diagnoses
+    - Prior notes (last 3 visits)
+  Format: structured JSON injected into LLM context
+  PHI handling: all patient data tokenized with patient ID (never stored in LLM inputs as plaintext)
+
+COMPONENT 3: LLM PIPELINE
+  Base model: Llama 3-70B (capability headroom for complex clinical reasoning)
+  
+  Training pipeline:
+    Phase 1 - CPT (Continued Pretraining) [1 week, 8×A100]:
+      Data: PubMed, clinical guidelines, medical textbooks (1B tokens)
+      Goal: update medical vocabulary and knowledge representations
+    
+    Phase 2 - SFT [2 days]:
+      Data: 20,000 (consultation_transcript, ideal_SOAP_note) pairs
+      Source: de-identified notes from hospital EHR, cleaned by clinical informaticists
+      Format: "[TRANSCRIPT]\n{transcript}\n\n[PATIENT_DATA]\n{patient_json}\n\n[SOAP NOTE]"
+    
+    Phase 3 - DPO [1 day]:
+      Data: 5,000 preference pairs: (good SOAP note vs physician-corrected note)
+      Goal: align output format with physician workflow preferences
+    
+    Phase 4 - Honesty fine-tuning:
+      Add "I cannot determine X from this consultation" abstention examples
+      Train to flag: missing info, contradictions with EHR, uncertainty
+
+COMPONENT 4: HALLUCINATION MITIGATION (critical for medical)
+  Pre-generation:
+    - Extract all numerical values from patient data into structured fact store
+    - Only allow numerical claims referencing fact store values
+  
+  Post-generation validation:
+    - Medication check: all medications in generated note must exist in patient's EHR medication list
+    - Lab value check: any mentioned lab result must match retrieved lab data (within 5%)
+    - Diagnosis code check: ICD-10 codes generated must be consistent with problem list
+    - NLI faithfulness: NLI(consultation_transcript, generated_note) ≥ 0.85
+  
+  If any check fails:
+    - Replace failing claim with "[PHYSICIAN REVIEW REQUIRED: reason]"
+    - Flag for mandatory physician review before signing
+
+COMPONENT 5: PHYSICIAN WORKFLOW INTEGRATION
+  UI: EHR-embedded web component (Epic/Cerner integration)
+  Workflow:
+    1. Physician ends consultation → note generated in background (< 30s)
+    2. Draft note appears in EHR for physician review
+    3. Physician can: accept, edit, or reject each section independently
+    4. Physician digitally signs → note locked
+    5. Edits logged for training feedback (with consent)
+  
+  Latency requirements:
+    - Note generation: < 30 seconds (acceptable for post-consultation workflow)
+    - No real-time requirements (batch generation OK)
+
+COMPONENT 6: COMPLIANCE & AUDIT
+  HIPAA compliance:
+    - All PHI encrypted (AES-256 at rest, TLS 1.3 in transit)
+    - De-identified for training (Safe Harbor method)
+    - BAA (Business Associate Agreement) with all vendors
+    - Audit log: every generation, edit, signature logged immutably
+    - Retention: 7 years per HIPAA requirements
+  
+  FDA guidance:
+    - System classified as "decision support" not "diagnostic AI" (physician always reviews)
+    - Clinical validation study required: compare note accuracy vs. manual notes
+    - Post-market surveillance: monthly accuracy metrics reported to compliance team
+  
+  Privacy:
+    - On-premise deployment (no cloud for PHI) or HIPAA-compliant private cloud
+    - Data never used for training without explicit physician + patient consent
+
+ROLLOUT PLAN:
+  Phase 1 (Month 1-2): Pilot with 20 physicians, 1 hospital
+    - Shadow mode: generate notes but don't show to physicians
+    - Measure accuracy vs. manual notes without physician awareness
+  
+  Phase 2 (Month 3-4): Limited deployment, 20 physicians
+    - Show generated notes, track acceptance rate, time saved, edit patterns
+    - Target: > 60% of notes accepted with < 2 edits
+  
+  Phase 3 (Month 5-6): Expand to 500 physicians
+    - Continuous improvement: physician edits → retraining data
+    - Monthly accuracy review by clinical team
+
+EXPECTED OUTCOMES (based on similar deployments):
+  Time saved per physician: 1-2 hours/day (documentation is 37% of physician time)
+  Note completeness: +25% vs. manual notes
+  Physician satisfaction: target NPS > 40
+  Hallucination rate: < 0.5% (validated by clinical audit)
+```
+
+---
+
 *Next: [QUICK_REFERENCE.md](./QUICK_REFERENCE.md)*

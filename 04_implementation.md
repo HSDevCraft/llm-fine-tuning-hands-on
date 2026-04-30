@@ -644,4 +644,155 @@ print(response)
 
 ---
 
+## Module Interview Q&A — Implementation
+
+**Q: What is the role of `DataCollatorForCompletionOnlyLM` and what goes wrong without it?**
+
+A: It sets `labels = -100` for all prompt tokens, so cross-entropy loss is computed only on the assistant response tokens. Without it, the model trains on the entire sequence including the prompt — wasting capacity learning to reproduce deterministic input text, diluting the gradient signal for the actual task, and potentially causing the model to "parrot" prompts during generation. The collator works by finding the `response_template` token sequence (e.g., `<|start_header_id|>assistant<|end_header_id|>`) and masking everything before it.
+
+---
+
+**Q: Explain what `prepare_model_for_kbit_training()` does internally.**
+
+A: It performs three operations critical for stable QLoRA training:
+1. **Upcasts LayerNorm weights to FP32:** LayerNorm in BF16/FP16 can overflow or lose precision during forward pass. Upcasting ensures stable normalization computations.
+2. **Upcasts the final LM head embedding to FP32:** The output projection must have sufficient precision for logit computation.
+3. **Enables gradient checkpointing** with the flag `use_reentrant=False`: The newer non-reentrant implementation is more memory-efficient and compatible with PEFT.
+Skipping this function causes training instability (NaN losses) when using 4-bit quantization.
+
+---
+
+**Q: What is the difference between `merge_and_unload()` and saving just the adapter weights?**
+
+A: 
+- **Saving adapter only** (`trainer.save_model()`): Saves `adapter_model.safetensors` + `adapter_config.json`. Loading requires both the base model AND the PEFT library. ~50MB for 7B LoRA r=16.
+- **`merge_and_unload()`**: Computes `W' = W₀ + (α/r)·BA` for every adapted layer and saves the full model weights. Loading requires only the standard HuggingFace `transformers` library. ~14GB for 7B BF16. This is the correct approach for production deployment — no PEFT dependency, no overhead.
+
+---
+
+**Q: How do you implement a proper train/eval split that prevents data leakage?**
+
+A: Data leakage occurs when the model sees eval examples during training (through contamination or improper splitting). Correct approach:
+```python
+from datasets import load_dataset
+import hashlib
+
+def hash_split(example, salt="my_project_v1"):
+    """Deterministic split based on content hash — reproducible across runs."""
+    h = hashlib.md5((salt + example["text"]).encode()).hexdigest()
+    return int(h, 16) % 100 < 5  # 5% goes to eval
+
+dataset = load_dataset("json", data_files="data.jsonl", split="train")
+# Split deterministically BEFORE any filtering decisions
+eval_set  = dataset.filter(hash_split)
+train_set = dataset.filter(lambda x: not hash_split(x))
+```
+Key rules: (1) split before quality filtering (not after — filtering can create leakage if based on model scoring), (2) use deterministic hash-based splits (not random, which changes per run), (3) never use eval examples for hyperparameter tuning.
+
+---
+
+**Q: What does `gradient_checkpointing_kwargs={"use_reentrant": False}` mean?**
+
+A: PyTorch has two gradient checkpointing implementations:
+- **Reentrant (`use_reentrant=True`, legacy):** Saves memory by recomputing activations but has limitations with custom autograd functions and can interact poorly with PEFT.
+- **Non-reentrant (`use_reentrant=False`, modern):** Uses a more robust mechanism that works correctly with PEFT's custom modules, supports higher-order gradients, and has slightly better memory savings (~5%). The `False` setting is required for correct behavior with QLoRA + PEFT + Flash Attention.
+
+---
+
+**Q: Why does packing improve throughput and what are the edge cases to watch?**
+
+A: Without packing, batches of short examples waste most of the context window on padding tokens — GPU compute is still consumed on pad-masked positions. Packing concatenates examples end-to-end separated by EOS tokens, filling the full `max_seq_length` window. A 2048-token window holding ten 200-token examples achieves ~10× higher useful-token density.
+
+**Edge cases:**
+- **Cross-contamination:** Attention attends across example boundaries by default. Use `DataCollatorForSeq2Seq` with attention masking or TRL's built-in packing which handles this correctly.
+- **Loss weighting:** With packing, shorter examples contribute proportionally less to the batch loss. Monitor per-task loss if tasks vary in response length.
+- **Very long examples:** If any single example exceeds `max_seq_length`, it gets truncated. Set `max_seq_length` to 95th percentile of your length distribution.
+
+---
+
+**Q: What metrics should you monitor during a QLoRA training run and what do they indicate?**
+
+A:
+
+| Metric | Healthy Range | Issue if Out of Range |
+|--------|--------------|----------------------|
+| `train/loss` | Steadily decreasing | Plateau → LR too low or rank too low; spike → corrupted batch |
+| `eval/loss` | Decreasing or stable | Rising while train_loss drops → overfitting |
+| `trainer/grad_norm` | 0.5–5.0 | >10 → gradient explosion (add clip); ≈0 → vanishing gradients |
+| `trainer/learning_rate` | Warmup then cosine decay | Flat → scheduler not working |
+| GPU utilization | >85% | <70% → CPU data loading bottleneck |
+| GPU memory | Stable | Growing → memory leak (use `torch.cuda.empty_cache()`) |
+
+---
+
+## System Design: Training Orchestration for Continuous Fine-Tuning
+
+**Problem:** "Design a system that automatically retrains a 7B model weekly as new labeled data arrives, with zero-downtime deployment."
+
+```
+ORCHESTRATION PIPELINE (Apache Airflow / Prefect)
+
+DAG: weekly_finetune
+  Schedule: every Monday 02:00 UTC
+
+Task 1: data_collection [30 min]
+  - Query label store: SELECT * FROM labels WHERE created_at > last_run_time
+  - Fetch corresponding raw conversations
+  - Assert: n_new_examples >= 1000 (skip if insufficient new data)
+  - Output: new_batch_{date}.jsonl
+
+Task 2: data_validation [15 min]
+  - Run quality filters (dedup, length, toxicity)
+  - Check class distribution: no task > 80% of batch
+  - Check PII: assert 0 unredacted emails/phones
+  - Output: validated_{date}.jsonl
+
+Task 3: dataset_merge [10 min]
+  - Merge new_batch with replay_buffer (30% of prev training data)
+  - Create train/eval split (95/5, hash-based)
+  - DVC commit with SHA hash
+  - Output: dataset_v{N}_{date}/
+
+Task 4: training [2-4 hrs, on A100 spot instance]
+  - Fetch: previous best adapter from S3
+  - Resume: QLoRA SFT from last checkpoint OR start fresh
+  - Early stopping: patience=3 eval steps
+  - Save: checkpoint every 30 min to S3
+  - On preemption: auto-resume from latest checkpoint
+
+Task 5: evaluation [30 min]
+  - Run: lm-eval harness (mmlu, hellaswag, arc_challenge)
+  - Run: task-specific eval on held-out test set
+  - Run: hallucination rate measurement
+  - Compare: all metrics vs baseline (last deployed model)
+  - Output: eval_report_{date}.json
+
+Task 6: gate_check [5 min]
+  Decision tree:
+    MMLU ≥ 98% of baseline?   → continue
+    Task metric ≥ +2%?         → continue
+    Hallucination ≤ +0.5%?    → continue
+    All gates pass → Task 7
+    Any gate fails → notify Slack, archive adapter, stop
+
+Task 7: canary_deploy [24 hrs]
+  - Deploy new adapter to 5% traffic via feature flag
+  - Monitor: CSAT, error rate, latency p99
+  - If all metrics stable for 24h → Task 8
+  - If any regression → auto-rollback, notify team
+
+Task 8: full_rollout [10 min]
+  - Promote: new adapter to 100% traffic
+  - Update: "current_best" pointer in S3
+  - Notify: team via Slack/PagerDuty
+
+INFRASTRUCTURE:
+  Training:  AWS EC2 p4d.24xlarge spot (8×A100 40GB) ~$5/hr × 3h = $15/run
+  Eval:      g5.12xlarge (4×A24G) ~$16/hr × 0.5h = $8/run
+  Storage:   S3 (adapters + datasets + checkpoints) ~$20/month
+  Total cost per week: ~$50 (vs $2,000+ for full retraining)
+```
+
+---
+
 *Next: [05 — Infrastructure](./05_infrastructure.md)*

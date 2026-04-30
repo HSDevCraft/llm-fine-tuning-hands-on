@@ -717,4 +717,162 @@ class CascadeRouter:
 
 ---
 
+## Module Interview Q&A — Deployment
+
+**Q: What is PagedAttention and why does it dramatically improve serving throughput?**
+
+A: Standard KV cache pre-allocates contiguous GPU memory equal to `max_seq_length × num_heads × d_head × 2 × dtype_bytes` per request — regardless of actual output length. For a 2048-token max with average 200-token outputs, 90% of allocated memory is wasted (internal fragmentation). PagedAttention (Kwon et al., 2023) divides KV cache into fixed-size "blocks" (pages) of 16 tokens each. A block table maps logical positions to physical pages — like OS virtual memory. Results: (1) near-zero fragmentation — only actually-generated tokens consume memory, (2) copy-on-write for parallel sampling (multiple beams share prefix pages), (3) 2–4× more concurrent requests per GPU at the same memory budget.
+
+---
+
+**Q: Explain continuous batching and how it differs from static batching.**
+
+A: Static batching: wait until N requests arrive, pad all to the same length, process as a batch. Problems: (1) long requests block short ones from completing, (2) padding wastes compute, (3) GPU is idle waiting for batch to fill.
+
+Continuous batching (Orca, 2022): the server maintains a running batch. When any request finishes (generates EOS), a new request immediately takes its slot — no waiting. This keeps the GPU continuously at high utilization. Results: 5–10× throughput improvement on heterogeneous workloads. vLLM and TGI both implement continuous batching by default.
+
+---
+
+**Q: What is speculative decoding and when does it not provide speedup?**
+
+A: Speculative decoding uses a small draft model to generate K tokens, then the large verifier model accepts/rejects them in one parallel forward pass. Speedup comes from: (1) draft model is much faster than verifier, (2) verifier's parallel pass costs the same as one autoregressive step.
+
+**When it does NOT provide speedup:**
+- **Low acceptance rate:** If draft model is poor quality, most tokens are rejected. The overhead of running draft + verifier exceeds the gain. Acceptance rate needs to be >0.7 for positive speedup.
+- **Short generations:** For responses < 20 tokens, setup overhead dominates.
+- **Compute-bound serving:** If the verifier is already at peak GPU utilization with continuous batching, adding draft model overhead reduces overall throughput.
+- **Mismatched tokenizers:** Draft and verifier MUST use the same tokenizer.
+
+---
+
+**Q: How do you implement zero-downtime deployment when updating a fine-tuned model?**
+
+A: Blue-green deployment pattern:
+```
+Current state: 100% traffic → Blue (current model)
+
+Step 1: Deploy Green (new model) alongside Blue
+  - Same vLLM cluster config
+  - Separate endpoint, not receiving traffic
+  - Run smoke tests: 50 synthetic requests, verify quality
+
+Step 2: Canary (5% traffic → Green)
+  - Feature flag or load balancer weight: 5% to Green, 95% to Blue
+  - Monitor for 1–24 hours: latency, error rate, CSAT
+  - Automated rollback if: error_rate > 1% OR p99_latency > SLA
+
+Step 3: Progressive rollout (5% → 25% → 50% → 100%)
+  - Each step: 30 min observation window
+  - Full rollout: Blue still running as immediate rollback target
+
+Step 4: Decommission Blue (after 24h of full Green traffic)
+  - Keep Blue checkpoint in S3 for 30 days (rollback option)
+```
+
+For LoRA adapters (much simpler): just swap the adapter file pointer — base model stays running, adapter swap is near-instantaneous (<100ms).
+
+---
+
+**Q: What is GPTQ quantization and how does it differ from bitsandbytes NF4?**
+
+A: Both are post-training quantization (PTQ) techniques but work differently:
+- **GPTQ (Frantar et al., 2022):** Layer-by-layer weight quantization using second-order information (Hessian). For each layer, minimizes `||WX - Q(W)X||²` where Q is the quantization function. Uses optimal rounding that minimizes task-specific reconstruction error. Typically 4-bit INT4. Supports efficient GPU kernels (ExLlama, ExLlama2). Used for inference only — no QLoRA-style training support.
+- **bitsandbytes NF4:** Uses quantile-based levels optimal for Gaussian distributions (not task-optimized). Less accurate than GPTQ per bit, but supports gradient computation — enables QLoRA training. Used for training efficiency; often replaced by GPTQ for inference serving.
+
+**Decision:** Training → QLoRA (NF4). Inference serving → GPTQ INT4 (better quality at same bit-width).
+
+---
+
+**Q: How do you detect and respond to model drift in production?**
+
+A: Model drift: degradation in output quality due to changes in input distribution (concept drift) or shifts in what users find acceptable (preference drift). Detection:
+1. **Input distribution monitoring:** Track embedding drift — compute cosine distance between recent input embeddings and training distribution embeddings. KS test on embedding clusters weekly.
+2. **Output quality monitoring:** Track implicit signals (session length, re-queries, escalations), explicit signals (CSAT, thumbs down rate), automatic scores (LLM-judge on sampled 1% of outputs).
+3. **Benchmark monitoring:** Re-run task-specific eval weekly on fixed holdout set. Regression > 5% triggers investigation.
+4. **Response pattern monitoring:** Track response length distribution, refusal rate, topic distribution — sudden changes indicate drift.
+
+Response: minor drift → queue for retraining. Major drift → immediate human review + potential rollback + emergency retraining.
+
+---
+
+**Q: What is the difference between tensor parallelism and pipeline parallelism for inference?**
+
+A: 
+- **Tensor Parallelism (TP):** Splits each weight matrix across GPUs within a layer. All GPUs participate in every token generation step. Requires NVLink (fast intra-node). Latency benefit: each forward pass is faster (distributed compute). Throughput: same. Best for: latency-sensitive applications, single-node deployments.
+- **Pipeline Parallelism (PP):** Assigns consecutive layers to different GPUs. Token passes through each GPU's layers sequentially. Cross-GPU communication only between stage boundaries. Works with slower inter-node networking. Throughput benefit: can serve multiple requests in pipeline stages simultaneously. Latency overhead: pipeline stage handoffs add latency. Best for: throughput-maximization, multi-node deployments.
+
+For inference serving: TP is preferred for latency-critical applications. PP is used when the model is too large for TP alone.
+
+---
+
+## System Design: High-Scale Production LLM Serving
+
+**Problem:** "Design a serving system for a consumer LLM assistant with 5 million daily active users, SLA: p99 < 3 seconds, 99.9% uptime."
+
+```
+CAPACITY PLANNING:
+  5M DAU × 5 queries/day = 25M queries/day
+  Peak factor: 10× average → 250M/24h/3600 × 10 = ~2,900 QPS peak
+  Average response: 300 tokens → 2,900 × 300 = 870,000 tok/s peak
+  
+  Per A100 80GB: ~2,000 tok/s (7B, GPTQ INT4, continuous batching)
+  GPUs needed: 870,000 / 2,000 = 435 GPUs → round up to 512 GPUs (20% headroom)
+  Estimated cost: 512 × $2/hr (spot) = $1,024/hr = ~$9M/year
+
+ARCHITECTURE:
+
+Global Load Balancing (AWS Route53 latency-based routing):
+  - 3 regions: us-east-1, eu-west-1, ap-southeast-1
+  - Route users to nearest region (< 50ms network latency)
+
+Per-Region Architecture:
+  ├── CDN + Semantic Cache (CloudFront + Redis)
+  │     Cache hit rate target: 30% (repeated/similar queries)
+  │     Cache: exact match (hash) + semantic (embedding similarity > 0.95)
+  │     Hit: < 50ms response
+  │
+  ├── API Gateway (Kong/AWS API GW)
+  │     - Rate limiting: 100 req/min per user, 10,000 req/min per tenant
+  │     - Authentication (JWT) + authorization
+  │     - Request validation + PII detection
+  │
+  ├── Inference Cluster (vLLM on A100)
+  │     - Kubernetes with custom GPU autoscaler
+  │     - Scale-up trigger: queue depth > 50 requests per pod
+  │     - Scale-down: queue depth < 5 for 5 minutes
+  │     - Min replicas: 20 (handles baseline 300 QPS, ensures fast scale-up)
+  │     - Max replicas: 200
+  │
+  ├── Model Storage (EFS + S3)
+  │     - Base model: EFS (NFS), shared across all pods (avoid repeated S3 downloads)
+  │     - Adapter store: S3 (accessed per-request for multi-tenant)
+  │
+  └── Observability (Prometheus + Grafana + Datadog)
+        - Metrics: RPS, p50/p95/p99 latency, error rate, GPU utilization, queue depth
+        - Alerts: p99 > 2s (warn), p99 > 3s (page), error_rate > 0.1% (page)
+        - Tracing: OpenTelemetry on 1% of requests (full distributed trace)
+
+FAULT TOLERANCE:
+  - Pod health checks: /health endpoint checked every 10s
+  - GPU failure: Kubernetes automatically reschedules to healthy node
+  - Region failure: Route53 health checks, automatic failover (< 60s)
+  - Multi-AZ within each region: pods spread across 3 AZs
+  - Circuit breaker: if downstream service fails, return cached fallback
+  - Graceful degradation: cache-only mode if inference cluster overloaded
+
+COST OPTIMIZATION:
+  - Spot instances: 70% of fleet (3× cheaper, handle interruptions via fast restart)
+  - On-demand: 30% (baseline guaranteed capacity)
+  - Semantic cache: 30% cache hit rate saves 30% inference cost = ~$2.7M/year
+  - Cascade routing: 40% of simple queries → small 1B model (10× cheaper)
+    Total effective cost: ~$4M/year (vs $9M without optimization)
+
+SLO TRACKING:
+  - Error budget: 99.9% uptime = 8.7 hours downtime/year
+  - Latency budget: p99 < 3s on 99.9% of requests
+  - Burn rate alerts: if error budget consumed >5%/day → immediate incident
+```
+
+---
+
 *Next: [11 — Case Studies](./11_case_studies.md)*

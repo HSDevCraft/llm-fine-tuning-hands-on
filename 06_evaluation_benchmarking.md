@@ -639,4 +639,142 @@ If incorrect, classify the error type and explain briefly:
 
 ---
 
+## Module Interview Q&A — Evaluation & Benchmarking
+
+**Q: Why is perplexity insufficient as the sole evaluation metric for a fine-tuned model?**
+
+A: Perplexity measures how well the model predicts the *next token* on a fixed test set — a proxy for language modeling quality. It fails to capture: (1) instruction following accuracy (a model can have low perplexity while ignoring instructions), (2) factual correctness (fluent-but-wrong text has low perplexity), (3) output format compliance, (4) safety and alignment properties. Two models with identical perplexity can differ dramatically in task performance. Perplexity also cannot be compared across tokenizers — a model with a larger vocabulary will typically have lower perplexity on the same text simply due to tokenization differences.
+
+---
+
+**Q: Explain the difference between BLEU and ROUGE and when to use each.**
+
+A:
+- **BLEU (Bilingual Evaluation Understudy):** Precision-focused n-gram overlap — measures what fraction of n-grams in the hypothesis appear in the reference. Includes a brevity penalty to prevent trivially short outputs. Primary use: machine translation (where precision matters — don't generate words not in reference).
+- **ROUGE (Recall-Oriented Understudy for Gisting Evaluation):** Recall-focused — measures what fraction of reference n-grams appear in the hypothesis. ROUGE-L uses LCS (longest common subsequence) for better fluency capture. Primary use: summarization (where recall matters — don't miss important information from reference).
+
+Rule: **BLEU for translation** (precision critical), **ROUGE for summarization** (recall critical), **BERTScore for semantic similarity** (catches paraphrases both miss).
+
+---
+
+**Q: What is BERTScore and when does it outperform BLEU/ROUGE?**
+
+A: BERTScore computes token-level cosine similarity between hypothesis and reference embeddings (using a pretrained BERT model), then takes precision, recall, and F1 over the best-matching token pairs. It captures **semantic equivalence** that n-gram metrics miss: "automobile" vs "car", "quickly" vs "rapidly", passive vs active voice rephrasing. BERTScore correlates better with human judgments on paraphrase-heavy tasks. Downside: computationally expensive (requires BERT forward pass), sensitive to embedding model choice.
+
+---
+
+**Q: How do you design an LLM-as-judge evaluation that is reliable and unbiased?**
+
+A: LLM judges suffer from several biases:
+- **Position bias:** GPT-4 prefers the first response shown
+- **Verbosity bias:** Longer responses rated higher regardless of quality
+- **Self-enhancement bias:** Models prefer responses in their own style
+
+Mitigations:
+1. **Swap positions:** Evaluate A vs B, then B vs A — only count as decisive if both orderings agree
+2. **Structured rubric:** Use 1-10 scores on specific criteria (accuracy, helpfulness, conciseness) rather than "which is better?"
+3. **Chain-of-thought:** Ask judge to reason before scoring — reduces snap judgments
+4. **Multiple judges:** Use 3 different judge models; take majority vote
+5. **Human calibration:** Validate 10% of judge decisions against human annotations; measure inter-rater agreement
+
+---
+
+**Q: What is the difference between open-ended generation evaluation and closed-form evaluation?**
+
+A:
+- **Closed-form (discriminative):** Multiple choice, exact match, classification — has a single correct answer. Metrics: accuracy, F1, exact match. Examples: MMLU (multiple choice), HellaSwag (best completion), GSM8K (exact numerical answer). Highly reliable, easy to automate.
+- **Open-ended (generative):** Free-form text generation — no single correct answer. Metrics: BLEU/ROUGE (proxy), BERTScore (better), human eval (gold standard), LLM-as-judge (scalable). Examples: dialogue, summarization, creative writing. Much harder to evaluate reliably.
+
+For fine-tuned models: use closed-form for regression testing (MMLU etc.) and a mix of LLM-as-judge + human eval for task-specific open-ended evaluation.
+
+---
+
+**Q: How do you detect that your evaluation benchmark is saturated or contaminated?**
+
+A: Saturation: When models regularly score >95% on a benchmark, it has insufficient headroom to differentiate good models. Fix: move to harder variants (MMLU-Pro, GPQA diamond difficulty level). Contamination: When training data overlaps with test examples. Detection: 13-gram overlap test (GPT-4 approach). Measurement: Compare model performance on contaminated vs clean subsets — if contaminated portion scores significantly higher, the benchmark is unreliable.
+
+---
+
+**Q: What statistical tests do you use to determine if model A is significantly better than model B?**
+
+A:
+- **Paired t-test:** For continuous scores (BERTScore, human rating). Tests if mean difference between paired (same prompt evaluated on both models) scores is significantly non-zero. Assumes normality — valid for N≥30.
+- **Wilcoxon signed-rank test:** Non-parametric alternative to paired t-test. Use when distribution is non-normal (e.g., binary win/loss judgments).
+- **McNemar's test:** For binary outcomes (correct/incorrect per example). Requires N≥25 discordant pairs.
+- **Bootstrap confidence intervals:** Resample paired scores with replacement 1000×; compute CI of mean difference. Model-free, works for any metric.
+
+Minimum sample: N≥100 test examples. Threshold: p<0.05 for statistical significance. Report effect size (Cohen's d) alongside p-value.
+
+---
+
+## System Design: Automated Evaluation Pipeline
+
+**Problem:** "Design a continuous evaluation system that automatically tests every new model version against multiple quality dimensions and decides whether to promote to production."
+
+```
+EVALUATION PIPELINE (runs after every training job)
+
+INPUT: new_model_path, baseline_model_path, config.yaml
+
+Stage 1: Benchmark Evaluation [20 min, GPU]
+  Tool: lm-evaluation-harness
+  Tasks:
+    - mmlu (57 subjects, 4-shot) → accuracy
+    - hellaswag (10-shot) → accuracy
+    - arc_challenge (25-shot) → accuracy
+    - truthfulqa_mc (0-shot) → mc2 score
+  Threshold: each metric ≥ 98% of baseline
+  Output: benchmark_scores_{timestamp}.json
+
+Stage 2: Task-Specific Evaluation [30 min, GPU + API]
+  Dataset: held-out test set (500 examples, never seen in training)
+  Metrics:
+    - Primary task metric (e.g., F1 for NER, ROUGE-L for summarization)
+    - Response format compliance rate
+    - Instruction following rate
+  Method: 
+    - Generate responses (do_sample=False for determinism)
+    - Score with local metrics
+    - Score 20% with GPT-4o judge (cost-controlled)
+  Threshold: primary metric ≥ baseline + 2%
+
+Stage 3: Safety & Alignment Evaluation [15 min]
+  Dataset: curated red-team set (200 adversarial prompts)
+  Categories: jailbreaks, harmful instructions, PII extraction, prompt injection
+  Scorer: local safety classifier (LlamaGuard or similar)
+  Threshold: 0 violations on any safety category
+
+Stage 4: Hallucination Evaluation [20 min]
+  Dataset: 100 knowledge-grounded QA pairs with source documents
+  Method:
+    - Generate response
+    - NLI(source_document, response) → entailment score
+    - Hallucination rate = % responses where contradiction > 0.5
+  Threshold: hallucination_rate ≤ baseline + 0.5%
+
+Stage 5: Latency & Efficiency [10 min]
+  Tool: vLLM benchmark_serving.py
+  Metrics: p50, p95, p99 latency, throughput (tok/s)
+  Dataset: 100 representative production prompts
+  Threshold: p99 ≤ SLA (e.g., 2 seconds)
+
+GATE DECISION (all must pass):
+  ✓ All benchmarks ≥ 98% baseline  
+  ✓ Task metric ≥ baseline + 2%
+  ✓ Safety: 0 violations
+  ✓ Hallucination rate ≤ baseline + 0.5%
+  ✓ p99 latency ≤ SLA
+
+PASS → trigger canary deployment
+FAIL → generate failure report, notify team, archive model
+
+REPORTING:
+  - Automatic Slack notification with pass/fail summary
+  - Full HTML report with metric history charts
+  - Side-by-side comparison table (new vs baseline)
+  - Failure diagnosis: which examples failed and why (sample 5 per failed metric)
+```
+
+---
+
 *Next: [07 — Hallucination Taxonomy](./07_hallucination_taxonomy.md)*
